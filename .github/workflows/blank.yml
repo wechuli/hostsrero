@@ -1,0 +1,61 @@
+name: etc-hosts-repro
+on:
+  workflow_dispatch:
+    inputs:
+      count:
+        description: "Jobs per image"
+        default: "20"
+        type: string
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      instances: ${{ steps.m.outputs.instances }}
+    steps:
+      - id: m
+        run: echo "instances=[$(seq -s , 1 "${{ inputs.count }}")]" >> "$GITHUB_OUTPUT"
+
+  check:
+    needs: setup
+    runs-on: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [ubuntu-latest, ubuntu-24.04]
+        instance: ${{ fromJSON(needs.setup.outputs.instances) }}
+    steps:
+      - name: Check /etc/hosts
+        run: |
+          source=$(cloud-init status --long | sed -n 's/^detail: //p')
+          case "$source" in
+            *Ec2*) cloud=AWS ;;
+            *Azure*) cloud=Azure ;;
+            *) cloud="unknown ($source)" ;;
+          esac
+          last=$(tail -n 1 /etc/hosts)
+          bad=$(awk '!/^[[:space:]]*(#|$)/ && $1 !~ /^[0-9a-fA-F:.]+$/' /etc/hosts)
+          echo "cloud=$cloud image=$ImageOS/$ImageVersion"
+          echo "last line: [$last]"
+          stat -c 'modified %y' /etc/hosts
+          status=ok
+          [ -n "$bad" ] && status=MALFORMED
+          echo "${{ matrix.image }} #${{ matrix.instance }}: $cloud, $status, last line \`$last\`" >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$bad" ]; then
+            echo "::error::Malformed /etc/hosts line on $cloud: [$bad]"
+            exit 1
+          fi
+
+      - name: Load /etc/hosts with libunbound
+        if: always()
+        continue-on-error: true
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-unbound
+          python3 - <<'PY'
+          import unbound
+          ctx = unbound.ub_ctx()
+          rc = ctx.hosts("/etc/hosts")
+          print("ub_ctx_hosts returned", rc, unbound.ub_strerror(rc))
+          raise SystemExit(1 if rc else 0)
+          PY
