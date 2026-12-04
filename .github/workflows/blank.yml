@@ -25,7 +25,22 @@ jobs:
         image: [ubuntu-latest, ubuntu-24.04]
         instance: ${{ fromJSON(needs.setup.outputs.instances) }}
     steps:
-      - name: Check /etc/hosts
+      - name: Install libunbound bindings
+        run: |
+          sudo apt-get update -qq || true
+          sudo apt-get install -y -qq python3-unbound || echo "python3-unbound not installed, libunbound checks will be skipped"
+          cat > "$RUNNER_TEMP/ub_check.py" <<'PY'
+          import sys
+          try:
+              import unbound
+          except ImportError:
+              print("skipped")
+              sys.exit(0)
+          rc = unbound.ub_ctx().hosts("/etc/hosts")
+          print(f"{rc} {unbound.ub_strerror(rc)}")
+          PY
+
+      - name: Before
         run: |
           source=$(cloud-init status --long | sed -n 's/^detail: //p')
           case "$source" in
@@ -33,29 +48,50 @@ jobs:
             *Azure*) cloud=Azure ;;
             *) cloud="unknown ($source)" ;;
           esac
-          last=$(tail -n 1 /etc/hosts)
-          bad=$(awk '!/^[[:space:]]*(#|$)/ && $1 !~ /^[0-9a-fA-F:.]+$/' /etc/hosts)
-          echo "cloud=$cloud image=$ImageOS/$ImageVersion"
-          echo "last line: [$last]"
-          stat -c 'modified %y' /etc/hosts
-          status=ok
-          [ -n "$bad" ] && status=MALFORMED
-          echo "${{ matrix.image }} #${{ matrix.instance }}: $cloud, $status, last line \`$last\`" >> "$GITHUB_STEP_SUMMARY"
-          if [ -n "$bad" ]; then
-            echo "::error::Malformed /etc/hosts line on $cloud: [$bad]"
-            exit 1
-          fi
+          echo "cloud=$cloud image=$ImageOS/$ImageVersion hostname=$(hostname -s)"
+          cp /etc/hosts "$RUNNER_TEMP/hosts.before"
+          echo "----- /etc/hosts before -----"
+          cat -n /etc/hosts
+          bad=$(awk '!/^[[:space:]]*(#|$)/ && $1 !~ /^[0-9a-fA-F:.]+$/' /etc/hosts | wc -l | tr -d " ")
+          ub=$(python3 "$RUNNER_TEMP/ub_check.py")
+          echo "malformed lines: $bad"
+          echo "libunbound: $ub"
+          {
+            echo "CLOUD=$cloud"
+            echo "BAD_BEFORE=$bad"
+            echo "UB_BEFORE=$ub"
+          } >> "$GITHUB_ENV"
 
-      - name: Load /etc/hosts with libunbound
-        if: always()
-        continue-on-error: true
+      - name: Repair /etc/hosts on AWS-backed runners
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq python3-unbound
-          python3 - <<'PY'
-          import unbound
-          ctx = unbound.ub_ctx()
-          rc = ctx.hosts("/etc/hosts")
-          print("ub_ctx_hosts returned", rc, unbound.ub_strerror(rc))
-          raise SystemExit(1 if rc else 0)
-          PY
+          ip_addr=$(ip -4 route get 1.1.1.1 | awk '{for (i = 1; i < NF; i++) if ($i == "src") print $(i + 1)}')
+          if [ -n "$ip_addr" ]; then
+            sudo sed -i -E "s/^[[:space:]]+([[:alpha:]])/${ip_addr} \1/" /etc/hosts
+          fi
+          tail -n 1 /etc/hosts
+
+      - name: After
+        run: |
+          echo "----- /etc/hosts after -----"
+          cat -n /etc/hosts
+          echo "----- diff -----"
+          diff -u "$RUNNER_TEMP/hosts.before" /etc/hosts || true
+          changed=$(diff "$RUNNER_TEMP/hosts.before" /etc/hosts | grep -c '^>' || true)
+          lines_before=$(wc -l < "$RUNNER_TEMP/hosts.before" | tr -d " ")
+          lines_after=$(wc -l < /etc/hosts | tr -d " ")
+          bad=$(awk '!/^[[:space:]]*(#|$)/ && $1 !~ /^[0-9a-fA-F:.]+$/' /etc/hosts | wc -l | tr -d " ")
+          ub=$(python3 "$RUNNER_TEMP/ub_check.py")
+          short=$(hostname -s)
+          expected=n/a
+          case "$short" in
+            ip-*-*-*-*) expected=$(echo "${short#ip-}" | tr - .) ;;
+          esac
+          match=n/a
+          if [ "$changed" -gt 0 ] && [ "$expected" != n/a ]; then
+            if tail -n 1 /etc/hosts | grep -q "^${expected} "; then match=yes; else match=NO; fi
+          fi
+          echo "changed lines: $changed, line count $lines_before -> $lines_after"
+          echo "malformed lines: $BAD_BEFORE -> $bad"
+          echo "libunbound: $UB_BEFORE -> $ub"
+          echo "inserted address matches hostname ($expected): $match"
+          echo "${{ matrix.image }} #${{ matrix.instance }} ($CLOUD): malformed $BAD_BEFORE -> $bad, libunbound \`$UB_BEFORE\` -> \`$ub\`, changed lines $changed, lines $lines_before -> $lines_after, address matches hostname: $match, last line now \`$(tail -n 1 /etc/hosts)\`" >> "$GITHUB_STEP_SUMMARY"
